@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.clean.injection import blank_injections, injection_spans
+from src.clean.injection import injection_spans, remove_injections, shift_offset
 from src.clean.light import clean_transformer_text
 from src.db import store
 from src.db.runs import register_model_run, resolve_run_id
@@ -156,10 +156,16 @@ def ingest(conn, contracts, force=False, log=print):
     ids = []
     for contract in contracts:
         contract_id = contract["contract_id"]
-        # #51: blank any sentence aimed at the model. Length preserving, so the
-        # page map built at extraction (#53) still describes this text.
+        # #51: delete any sentence aimed at the model, so it reads exactly the
+        # contract without it. The page map (#53) was built on the text before the
+        # deletion, so its offsets move by the same spans.
         injected = injection_spans(contract["text"])
-        text = blank_injections(contract["text"])
+        text = remove_injections(contract["text"])
+        pages = contract.get("pages")
+        if pages is not None and injected:
+            pages = pages.assign(
+                start_char=[shift_offset(o, injected) for o in pages["start_char"]],
+                end_char=[shift_offset(o, injected) for o in pages["end_char"]])
         if not force and _already_ingested(conn, contract_id, len(text)):
             log(f"  ingest  skip  {contract_id[:70]} (already in DB)")
             ids.append(contract_id)
@@ -173,14 +179,13 @@ def ingest(conn, contracts, force=False, log=print):
                               split=contract.get("split"), n_chars=len(text),
                               source=contract.get("source"))
         store.replace_chunks(conn, contract_id, chunks)
-        pages = contract.get("pages")
         if pages is not None:
             store.replace_pages(conn, contract_id, pages)
         n_pages = 0 if pages is None else len(pages)
         pages_note = f"  {n_pages:>3} pages" if n_pages else ""
         log(f"  ingest  {len(chunks):>4} chunks{pages_note}  {contract_id[:70]}")
         if injected:
-            log(f"  ingest  NOTE  blanked {len(injected)} sentence(s) aimed at the "
+            log(f"  ingest  NOTE  removed {len(injected)} sentence(s) aimed at the "
                 f"model (#51), at {injected}")
         for warning in contract.get("warnings") or ():
             log(f"  ingest  NOTE  {warning}")
