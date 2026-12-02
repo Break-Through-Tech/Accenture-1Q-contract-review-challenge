@@ -12,11 +12,17 @@ Follows docs/ARCHITECTURE.md section 3, with four changes #46 needs:
   ``(contract_id, run_id, rules_version)`` for the same reason.
 * ``model_run`` records the decision ``threshold``, since ``prediction.predicted``
   depends on it.
+
+``contract_page`` is added by #53: contracts read from PDF or Word files carry a
+page map, and a flagged clause's offsets are turned back into a page and line
+number from it. It is empty for formats that record no pagination (plain .txt,
+Word files with no page breaks) and for CUAD contracts, which arrive as JSON.
 """
 
 TABLES = [
     "contract",
     "chunk",
+    "contract_page",
     "model_run",
     "prediction",
     "category_metric",
@@ -45,6 +51,14 @@ CREATE TABLE IF NOT EXISTS chunk (
     text_light   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chunk_contract ON chunk(contract_id);
+
+CREATE TABLE IF NOT EXISTS contract_page (
+    contract_id  TEXT NOT NULL REFERENCES contract(contract_id) ON DELETE CASCADE,
+    page_number  INTEGER NOT NULL,
+    start_char   INTEGER NOT NULL,   -- half-open [start_char, end_char) into contract text
+    end_char     INTEGER NOT NULL,
+    PRIMARY KEY (contract_id, page_number)
+);
 
 CREATE TABLE IF NOT EXISTS model_run (
     run_id        TEXT PRIMARY KEY,

@@ -4,14 +4,14 @@ Three stages, each runnable on its own. Each one reads what the previous stage
 wrote to ``results/cuad_results.db``, so a failure late in the chain never means
 redoing the expensive part.
 
-    ingest   contract text      -> contract, chunk          (clean, then chunk, as in training)
+    ingest   contract file/text -> contract, chunk, page    (clean, then chunk, as in training)
     infer    chunk              -> model_run, prediction    (needs the model checkpoint)
     score    prediction, chunk  -> clause_register, triage_score   (needs risk_rules.yaml only)
 
 Run from the repository root:
 
     python -m src.pipeline run --cuad test:0 --cuad train:0      # all three stages
-    python -m src.pipeline run --file path/to/contract.txt
+    python -m src.pipeline run --file path/to/contract.pdf       # .txt, .pdf or .docx
     python -m src.pipeline ingest --cuad test:all                # just chunk the test split
     python -m src.pipeline infer                                 # predict whatever has no predictions yet
     python -m src.pipeline score                                 # re-score everything, e.g. after editing the rules
@@ -32,11 +32,17 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.clean.injection import remove_injections
+from src.clean.injection import injection_spans, remove_injections, shift_offset
 from src.clean.light import clean_transformer_text
 from src.db import store
 from src.db.runs import register_model_run, resolve_run_id
 from src.ingest.chunker import chunk_contract
+from src.ingest.documents import (
+    SUPPORTED_SUFFIXES,
+    DocumentError,
+    extract_document,
+    pages_frame,
+)
 from src.risk.evidence import extract_evidence
 from src.risk.scorer import DEFAULT_RULES_PATH, load_rules, score_clauses
 from src.risk.triage import triage_contracts
@@ -86,13 +92,22 @@ def cuad_contracts(spec):
 
 
 def file_contract(path):
+    """One contract read from a .txt, .pdf or .docx file (#53).
+
+    ``pages`` is the file's page map, empty for formats that record no
+    pagination. ``warnings`` is anything the reviewer should know about the
+    extraction. Raises ``DocumentError`` if the file cannot be read.
+    """
     path = Path(path)
+    document = extract_document(path)
     return {
         "contract_id": path.stem,
         "title": path.stem,
         "split": "external",
-        "source": str(path),
-        "text": path.read_text(encoding="utf-8", errors="replace"),
+        "source": f"{document.source_format}:{path}",
+        "text": document.text,
+        "pages": pages_frame(document),
+        "warnings": document.warnings,
     }
 
 
@@ -140,7 +155,17 @@ def ingest(conn, contracts, force=False, log=print):
     """
     ids = []
     for contract in contracts:
-        contract_id, text = contract["contract_id"], remove_injections(contract["text"])
+        contract_id = contract["contract_id"]
+        # #51: delete any sentence aimed at the model, so it reads exactly the
+        # contract without it. The page map (#53) was built on the text before the
+        # deletion, so its offsets move by the same spans.
+        injected = injection_spans(contract["text"])
+        text = remove_injections(contract["text"])
+        pages = contract.get("pages")
+        if pages is not None and injected:
+            pages = pages.assign(
+                start_char=[shift_offset(o, injected) for o in pages["start_char"]],
+                end_char=[shift_offset(o, injected) for o in pages["end_char"]])
         if not force and _already_ingested(conn, contract_id, len(text)):
             log(f"  ingest  skip  {contract_id[:70]} (already in DB)")
             ids.append(contract_id)
@@ -154,7 +179,16 @@ def ingest(conn, contracts, force=False, log=print):
                               split=contract.get("split"), n_chars=len(text),
                               source=contract.get("source"))
         store.replace_chunks(conn, contract_id, chunks)
-        log(f"  ingest  {len(chunks):>4} chunks  {contract_id[:70]}")
+        if pages is not None:
+            store.replace_pages(conn, contract_id, pages)
+        n_pages = 0 if pages is None else len(pages)
+        pages_note = f"  {n_pages:>3} pages" if n_pages else ""
+        log(f"  ingest  {len(chunks):>4} chunks{pages_note}  {contract_id[:70]}")
+        if injected:
+            log(f"  ingest  NOTE  removed {len(injected)} sentence(s) aimed at the "
+                f"model (#51), at {injected}")
+        for warning in contract.get("warnings") or ():
+            log(f"  ingest  NOTE  {warning}")
     return ids
 
 
@@ -303,7 +337,8 @@ def _parser():
 
     def sources(p):
         p.add_argument("--file", action="append", default=[], metavar="PATH",
-                       help="a .txt contract (repeatable)")
+                       help=f"a contract file ({', '.join(SUPPORTED_SUFFIXES)}); "
+                            f"repeatable")
         p.add_argument("--cuad", action="append", default=[], metavar="SPLIT:N",
                        help="CUAD contract: test:3, train:0-9, test:all (repeatable)")
 
@@ -356,10 +391,10 @@ def main(argv=None):
         if args.command in ("run", "ingest"):
             if not (args.file or args.cuad):
                 raise SystemExit("give at least one --file or --cuad")
-            missing = [f for f in args.file if not Path(f).is_file()]
-            if missing:
-                raise SystemExit(f"contract file not found: {', '.join(missing)}")
-            contracts = gather_sources(args.file, args.cuad)
+            try:
+                contracts = gather_sources(args.file, args.cuad)
+            except DocumentError as error:
+                raise SystemExit(str(error))
 
         if args.command == "ingest":
             ingest(conn, contracts, force=args.force)

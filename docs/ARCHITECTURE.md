@@ -106,6 +106,7 @@ The Results DB is the single source of truth for everything downstream of the cl
 ```mermaid
 erDiagram
     CONTRACT ||--o{ CHUNK : "split into"
+    CONTRACT ||--o{ CONTRACT_PAGE : "paginated as"
     CHUNK ||--o{ PREDICTION : "scored as"
     MODEL_RUN ||--o{ PREDICTION : "produced"
     MODEL_RUN ||--o{ CATEGORY_METRIC : "evaluated by"
@@ -119,7 +120,13 @@ erDiagram
         string title
         string split "train, test or external"
         int n_chars
-        string source "file path or cuad:split:index"
+        string source "format:path or cuad:split:index"
+    }
+    CONTRACT_PAGE {
+        string contract_id FK
+        int page_number PK
+        int start_char "half-open span of this page"
+        int end_char
     }
     CHUNK {
         string chunk_id PK
@@ -202,7 +209,8 @@ What the implementation (#46) added to the original design, and why:
 
 | Component | Layer | Input | Output | Status |
 |---|---|---|---|---|
-| Loader | Preprocessing | Raw CUAD JSON or a `.txt` file | Contract text + answer spans | Frozen (official split, no PDF parsing yet: #53) |
+| Loader | Preprocessing | Raw CUAD JSON | Contract text + answer spans | Frozen (official split; CUAD is never parsed from PDF) |
+| Document reader | Preprocessing | A `.txt`, `.pdf` or `.docx` file | Contract text + page map | Built in #53 (`src/ingest/documents.py`); legacy `.doc` is out of scope |
 | Chunker | Preprocessing | Contract text | Chunks with character offsets | Frozen (510 tokens, 128 overlap; decided in #22, built in #23) |
 | Span-to-label mapper | Preprocessing | Chunks + `answer_start` spans | 41 nullable labels per chunk | Frozen; 7 train-excluded categories remain missing in train labels |
 | Light cleaner | Preprocessing | Labeled chunks | Cleaned text column | Frozen (applied after mapping) |
@@ -258,6 +266,7 @@ What the implementation (#46) added to the original design, and why:
 - **Chunking: sliding token windows, 510 tokens with 128 overlap.** 510 is DistilRoBERTa's 512-token limit minus its 2 special tokens. Keeps 97.8% of annotated clauses whole on train. The strategy was chosen for the transformer's tokenizer, so dropping the baseline does not affect it.
 - **Macro-F1 as the headline metric.** CUAD is heavily imbalanced, so accuracy is misleading.
 - **Rule-based risk scoring.** No ground-truth risk labels exist, and explainability matters more than raw capability here.
+- **Contract files are read into text plus a page map, never into annotated text** (#53). Page and line numbers are kept beside the text in `contract_page`, because writing them into the string would shift the character offsets that locate every clause. CUAD itself is still read from JSON; PDF and Word reading applies only to contracts supplied as files. There is no OCR, so a scanned PDF is rejected with an explanation rather than treated as an empty contract.
 
 **Known data caveats to carry through every report**
 

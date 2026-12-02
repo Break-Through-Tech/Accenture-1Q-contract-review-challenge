@@ -9,6 +9,8 @@ re-running a stage never duplicates rows:
 
 * ``replace_chunks``          all chunks of one contract (and, by cascade, their
                               predictions and clause rows)
+* ``replace_pages``           the page map of one contract, for files that carry
+                              pagination (#53)
 * ``replace_predictions``     one contract under one model run
 * ``replace_clause_register`` some contracts under one (run_id, rules_version)
 * ``replace_triage``          every contract under one (run_id, rules_version),
@@ -73,6 +75,7 @@ def _in_clause(values) -> str:
 # --- writes -------------------------------------------------------------------
 
 CONTRACT_COLUMNS = ["contract_id", "title", "split", "n_chars", "source"]
+PAGE_COLUMNS = ["contract_id", "page_number", "start_char", "end_char"]
 CHUNK_COLUMNS = ["chunk_id", "contract_id", "chunk_index", "start_char", "end_char",
                  "n_tokens", "text", "text_light"]
 MODEL_RUN_COLUMNS = ["run_id", "model_name", "artifact_uri", "git_commit", "created_at",
@@ -106,6 +109,21 @@ def replace_chunks(conn, contract_id, chunks: pd.DataFrame) -> int:
     with conn:
         conn.execute("DELETE FROM chunk WHERE contract_id = ?", (contract_id,))
         return _insert(conn, "chunk", frame, CHUNK_COLUMNS)
+
+
+def replace_pages(conn, contract_id, pages: pd.DataFrame) -> int:
+    """Replace a contract's page map (#53).
+
+    ``pages`` holds ``page_number``, ``start_char`` and ``end_char``, as
+    ``documents.pages_frame`` returns. An empty frame clears the map, which is
+    right for a format that records no pagination.
+    """
+    frame = pages.assign(contract_id=contract_id) if not pages.empty else pages
+    with conn:
+        conn.execute("DELETE FROM contract_page WHERE contract_id = ?", (contract_id,))
+        if frame.empty:
+            return 0
+        return _insert(conn, "contract_page", frame, PAGE_COLUMNS)
 
 
 def upsert_model_run(conn, run: dict, category_metrics: Optional[pd.DataFrame] = None):
@@ -203,6 +221,14 @@ def read_chunks(conn, contract_ids=None) -> pd.DataFrame:
     return pd.read_sql_query(
         f"SELECT {', '.join(CHUNK_COLUMNS)} FROM chunk WHERE 1=1{where} "
         "ORDER BY contract_id, chunk_index", conn, params=params)
+
+
+def read_pages(conn, contract_ids=None) -> pd.DataFrame:
+    """Page maps for the given contracts, ordered by page number (#53)."""
+    where, params = _where_contracts(contract_ids)
+    return pd.read_sql_query(
+        f"SELECT {', '.join(PAGE_COLUMNS)} FROM contract_page WHERE 1=1{where} "
+        "ORDER BY contract_id, page_number", conn, params=params)
 
 
 def read_model_run(conn, run_id) -> Optional[dict]:
