@@ -40,6 +40,25 @@ For inference on a laptop the CPU build is enough and much smaller:
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
+### Interactive dashboard
+
+Install the project requirements, then start Streamlit from the repository root:
+
+```bash
+streamlit run app.py
+```
+
+The **Prepare, train & evaluate** tab builds the chunk and label files, then
+trains/evaluates the transformer. The **Review contracts** tab accepts a CUAD
+sample or an uploaded `.txt` file and exposes ingest, inference, risk scoring,
+and report generation as separate actions. Select only the contracts you want
+each stage to process. Data preparation replaces the existing processed files;
+training writes to the output directory in the selected transformer config.
+
+The dashboard runs work in the Streamlit server's Python process. It does not
+provide GPU access by itself; use a Colab GPU runtime for model training and
+inference when needed.
+
 **Model checkpoint.** Checkpoints are not in git. Download the trained run folder
 from the shared Drive and put it at `models/distilroberta-cuad/`, so that this file
 exists: `models/distilroberta-cuad/run_metadata.json`. (`/models/` is gitignored.)

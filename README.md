@@ -37,6 +37,15 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+Start the interactive dashboard from the repository root:
+
+```bash
+streamlit run app.py
+```
+
+The dashboard can prepare training data, train and evaluate the transformer,
+and run individual contract-review stages. Training is intended for a Colab GPU.
+
 The CUAD dataset is committed in `data/cuad/`. Put a trained model run from the
 shared Drive at `models/distilroberta-cuad/`, then run a contract end to end:
 
