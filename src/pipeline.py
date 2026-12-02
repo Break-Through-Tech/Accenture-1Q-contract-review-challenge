@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.clean.injection import remove_injections
+from src.clean.injection import blank_injections, injection_spans
 from src.clean.light import clean_transformer_text
 from src.db import store
 from src.db.runs import register_model_run, resolve_run_id
@@ -155,7 +155,11 @@ def ingest(conn, contracts, force=False, log=print):
     """
     ids = []
     for contract in contracts:
-        contract_id, text = contract["contract_id"], remove_injections(contract["text"])
+        contract_id = contract["contract_id"]
+        # #51: blank any sentence aimed at the model. Length preserving, so the
+        # page map built at extraction (#53) still describes this text.
+        injected = injection_spans(contract["text"])
+        text = blank_injections(contract["text"])
         if not force and _already_ingested(conn, contract_id, len(text)):
             log(f"  ingest  skip  {contract_id[:70]} (already in DB)")
             ids.append(contract_id)
@@ -175,6 +179,9 @@ def ingest(conn, contracts, force=False, log=print):
         n_pages = 0 if pages is None else len(pages)
         pages_note = f"  {n_pages:>3} pages" if n_pages else ""
         log(f"  ingest  {len(chunks):>4} chunks{pages_note}  {contract_id[:70]}")
+        if injected:
+            log(f"  ingest  NOTE  blanked {len(injected)} sentence(s) aimed at the "
+                f"model (#51), at {injected}")
         for warning in contract.get("warnings") or ():
             log(f"  ingest  NOTE  {warning}")
     return ids
