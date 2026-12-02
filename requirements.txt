@@ -4,9 +4,9 @@ numpy
 pyyaml
 pyarrow
 
-# Contract file input (#53): PDF text extraction. .docx needs nothing extra, as
-# it is a zip of XML the standard library can read.
+# Contract file input: searchable PDF and Word document text extraction.
 pypdf
+python-docx
 
 # Plotting
 matplotlib

@@ -6,6 +6,7 @@ Run from the repository root with ``streamlit run app.py``.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -15,8 +16,8 @@ import streamlit as st
 import yaml
 
 from src.db import store
-from src.db.runs import resolve_run_id
 from src.ingest import build_dataset
+from src.ingest.document_reader import extract_document_text
 from src.models.trainer import train_and_evaluate
 from src.pipeline import DEFAULT_RUN_DIR, CUAD_FILES, gather_sources, ingest, infer, score
 from src.report import DEFAULT_OUT_DIR, write_reports
@@ -28,7 +29,7 @@ DEFAULT_CONFIG = ROOT / "configs" / "transformer.yaml"
 
 st.set_page_config(page_title="CUAD Contract Review", page_icon="📄", layout="wide")
 st.title("CUAD Contract Review Dashboard")
-st.caption("Prepare and evaluate the classifier, or run contract review stages one at a time.")
+st.caption("Prepare and evaluate the classifier, or run a complete contract review in one step.")
 
 
 def _path_input(label: str, default: Path, key: str) -> Path:
@@ -147,130 +148,164 @@ with tab_review:
         rules_path = _path_input("Risk rules", DEFAULT_RULES_PATH, "rules_path")
     with col_opts:
         batch_size = st.number_input("Inference batch size", min_value=1, max_value=64, value=8)
-
-    st.markdown("#### Select contracts to ingest")
-    source_type = st.radio("Contract source", ["CUAD sample", "Upload a .txt contract"], horizontal=True)
-    selected_sources = []
-    if source_type == "CUAD sample":
-        split = st.selectbox("CUAD split", ["test", "train"])
-        selection_type = st.radio("Selection", ["One contract", "Index range", "Entire split"], horizontal=True)
-        if selection_type == "One contract":
-            try:
-                dataset = json.loads(CUAD_FILES[split].read_text(encoding="utf-8"))["data"]
-                index = st.number_input("Contract index", min_value=0, max_value=len(dataset) - 1, value=0)
-                spec = f"{split}:{int(index)}"
-            except Exception as exc:
-                spec = None
-                st.error(f"Could not load CUAD data: {exc}")
-        elif selection_type == "Index range":
-            start_col, end_col = st.columns(2)
-            with start_col:
-                start_index = st.number_input("Start index", min_value=0, value=0, step=1)
-            with end_col:
-                end_index = st.number_input("End index (inclusive)", min_value=0, value=4, step=1)
-            spec = f"{split}:{int(start_index)}-{int(end_index)}" if end_index >= start_index else None
-            if end_index < start_index:
-                st.warning("End index must be greater than or equal to start index.")
-        else:
-            spec = f"{split}:all"
-            st.warning("An entire CUAD split contains many contracts and can take a long time to process.")
-        if spec:
-            try:
-                selected_sources = gather_sources(cuad_specs=[spec])
-            except Exception as exc:
-                st.error(f"Could not load selected CUAD contracts: {exc}")
-    else:
-        upload = st.file_uploader("Upload contract text", type=["txt"])
-        if upload is not None:
-            text = upload.getvalue().decode("utf-8", errors="replace")
-            contract_id = Path(upload.name).stem
-            selected_sources = [{
-                "contract_id": contract_id,
-                "title": contract_id,
-                "split": "external",
-                "source": f"upload:{upload.name}",
-                "text": text,
-            }]
-            st.caption(f"Loaded {len(text):,} characters from {upload.name}.")
-
-    if selected_sources:
-        st.caption(f"Selected {len(selected_sources):,} contract(s): " + ", ".join(c["contract_id"] for c in selected_sources[:3]) + (" …" if len(selected_sources) > 3 else ""))
-    if st.button("Ingest selected contracts (clean and chunk)", disabled=not selected_sources, use_container_width=True):
-        conn = store.connect(db_path)
-        try:
-            ids = _capture(lambda: ingest(conn, selected_sources), "Selected contracts were ingested.")
-            if ids is not None:
-                st.session_state["last_ingested_ids"] = ids
-        finally:
-            conn.close()
-
-    st.markdown("#### Run the remaining stages")
     counts, triage, contracts_frame = _read_db_summary(db_path)
     contract_ids = contracts_frame["contract_id"].astype(str).tolist() if not contracts_frame.empty else []
-    defaults = [cid for cid in st.session_state.get("last_ingested_ids", []) if cid in contract_ids]
-    chosen_ids = st.multiselect("Contracts for inference and scoring", options=contract_ids, default=defaults, help="Select only the contracts you want the next stage to process.")
     has_model = _find_checkpoint(run_dir) is not None
     if has_model and run_dir != selected_run_dir:
         st.info(f"Found the checkpoint inside the selected folder: {run_dir}")
     if not has_model:
         st.warning(f"A trained model checkpoint was not found at {run_dir}.")
+    st.markdown("#### Choose what to review")
+    review_mode = st.radio("Contract source", ["New contracts", "Already in results database"], horizontal=True)
+    selected_sources = []
+    selected_ids = []
+    if review_mode == "New contracts":
+        source_type = st.radio("Source type", ["CUAD sample", "Upload contract files"], horizontal=True)
+        if source_type == "CUAD sample":
+            split = st.selectbox("CUAD split", ["test", "train"])
+            selection_type = st.radio("Selection", ["One contract", "Index range", "Entire split"], horizontal=True)
+            if selection_type == "One contract":
+                try:
+                    dataset = json.loads(CUAD_FILES[split].read_text(encoding="utf-8"))["data"]
+                    index = st.number_input("Contract index", min_value=0, max_value=len(dataset) - 1, value=0)
+                    spec = f"{split}:{int(index)}"
+                except Exception as exc:
+                    spec = None
+                    st.error(f"Could not load CUAD data: {exc}")
+            elif selection_type == "Index range":
+                start_col, end_col = st.columns(2)
+                with start_col:
+                    start_index = st.number_input("Start index", min_value=0, value=0, step=1)
+                with end_col:
+                    end_index = st.number_input("End index (inclusive)", min_value=0, value=4, step=1)
+                spec = f"{split}:{int(start_index)}-{int(end_index)}" if end_index >= start_index else None
+                if end_index < start_index:
+                    st.warning("End index must be greater than or equal to start index.")
+            else:
+                spec = f"{split}:all"
+                st.warning("An entire CUAD split may take a long time to process.")
+            if spec:
+                try:
+                    selected_sources = gather_sources(cuad_specs=[spec])
+                except Exception as exc:
+                    st.error(f"Could not load selected CUAD contracts: {exc}")
+        else:
+            uploads = st.file_uploader(
+                "Upload contract files", type=["txt", "pdf", "docx", "doc"],
+                accept_multiple_files=True,
+                help="PDFs must contain selectable text. Legacy .doc files require antiword; .docx works directly.",
+            )
+            for upload in uploads or []:
+                try:
+                    text = extract_document_text(upload.name, upload.getvalue())
+                    contract_id = Path(upload.name).stem
+                    selected_sources.append({
+                        "contract_id": contract_id,
+                        "title": contract_id,
+                        "split": "external",
+                        "source": f"upload:{upload.name}",
+                        "text": text,
+                    })
+                except Exception as exc:
+                    st.error(f"{upload.name}: {exc}")
+            if selected_sources:
+                st.caption(f"Extracted text from {len(selected_sources)} uploaded contract(s).")
+    else:
+        selected_ids = st.multiselect(
+            "Contracts already in the results database", options=contract_ids,
+            help="The selected contracts will be predicted (if needed), scored, and reported.",
+        )
 
-    stage_a, stage_b, stage_c = st.columns(3)
-    with stage_a:
-        if st.button("Predict categories", disabled=not (chosen_ids and has_model), use_container_width=True):
-            conn = store.connect(db_path)
-            try:
-                _capture(lambda: infer(conn, run_dir=run_dir, contract_ids=chosen_ids, batch_size=int(batch_size)), "Inference finished.")
-            finally:
-                conn.close()
-    with stage_b:
-        if st.button("Score risk and triage", disabled=not (chosen_ids and has_model and rules_path.is_file()), use_container_width=True):
-            conn = store.connect(db_path)
-            try:
-                try:
-                    run_id = resolve_run_id(conn, run_dir=run_dir)
-                    rules = load_rules(rules_path)
-                    result = _capture(lambda: score(conn, run_id, rules, contract_ids=chosen_ids), "Risk scoring and triage finished.")
-                    if result is not None:
-                        st.markdown("##### Contract triage")
-                        st.dataframe(result, use_container_width=True)
-                        clauses = store.read_clause_register(
-                            conn,
-                            run_id=run_id,
-                            rules_version=rules["version"],
-                            contract_ids=chosen_ids,
-                        )
-                        st.markdown("##### Detected categories and evidence")
-                        if clauses.empty:
-                            st.info("No categories cleared the model threshold for these contracts.")
-                        else:
-                            display_cols = ["contract_id", "category", "risk_level", "risk_score",
-                                            "evidence_text", "start_char", "end_char"]
-                            st.dataframe(clauses[display_cols], use_container_width=True)
-                except Exception as exc:
-                    st.error(f"{type(exc).__name__}: {exc}")
-            finally:
-                conn.close()
-    with stage_c:
-        report_dir = _path_input("Report output folder", DEFAULT_OUT_DIR, "report_dir")
-        if st.button("Generate reports", disabled=not (chosen_ids and has_model and rules_path.is_file()), use_container_width=True):
-            conn = store.connect(db_path)
-            try:
-                try:
-                    run_id = resolve_run_id(conn, run_dir=run_dir)
-                    rules = load_rules(rules_path)
-                    files = _capture(lambda: write_reports(conn, chosen_ids, run_id, rules, report_dir), "Reports generated.")
-                    if files:
-                        st.write([str(path) for path in files])
-                        text_reports = [path for path in files if Path(path).suffix.lower() == ".txt"]
-                        if text_reports:
-                            report_path = text_reports[0]
-                            with st.expander(f"Preview report: {report_path.name}"):
-                                st.code(report_path.read_text(encoding="utf-8"), language="text")
-                except Exception as exc:
-                    st.error(f"{type(exc).__name__}: {exc}")
-            finally:
-                conn.close()
+    review_ids = [source["contract_id"] for source in selected_sources] if selected_sources else selected_ids
+    if selected_sources:
+        source_signature = tuple(
+            (item["contract_id"], hashlib.sha256(item["text"].encode("utf-8")).hexdigest())
+            for item in selected_sources
+        )
+    else:
+        source_signature = tuple(selected_ids)
+    review_signature = (review_mode, source_signature, str(run_dir), str(db_path))
+    if review_ids:
+        st.caption(f"Ready to review {len(review_ids):,} contract(s).")
+    report_dir = _path_input("Report output folder", DEFAULT_OUT_DIR, "report_dir")
+    if not rules_path.is_file():
+        st.error(f"Risk rules file not found: {rules_path}")
+
+    def run_complete_review():
+        conn = store.connect(db_path)
+        try:
+            print("Step 1/4: ingesting and chunking contracts")
+            if selected_sources:
+                ids = ingest(conn, selected_sources)
+            else:
+                ids = list(selected_ids)
+            if not ids:
+                raise ValueError("Select at least one contract to review.")
+            # `ingest` above has completed for new sources. Existing DB contracts
+            # are already ingested, so the same step is skipped for them.
+            print("Step 2/4: predicting contract categories")
+            run_id = infer(conn, run_dir=run_dir, contract_ids=ids, batch_size=int(batch_size))
+            print("Step 3/4: scoring clauses and ranking contracts")
+            rules = load_rules(rules_path)
+            triage_result = score(conn, run_id, rules, contract_ids=ids)
+            clauses = store.read_clause_register(
+                conn, run_id=run_id, rules_version=rules["version"], contract_ids=ids
+            )
+            print("Step 4/4: generating review reports")
+            files = write_reports(conn, ids, run_id, rules, report_dir)
+            return {
+                "contract_ids": ids,
+                "run_id": run_id,
+                "triage": triage_result,
+                "clauses": clauses,
+                "reports": [str(path) for path in files],
+            }
+        finally:
+            conn.close()
+
+    if st.button(
+        "Run complete contract review",
+        type="primary",
+        use_container_width=True,
+        disabled=not (review_ids and has_model and rules_path.is_file()),
+    ):
+        result = _capture(run_complete_review, "Contract review finished.")
+        if result is not None:
+            st.session_state["completed_review"] = result
+            st.session_state["completed_review_signature"] = review_signature
+
+    counts, triage, contracts_frame = _read_db_summary(db_path)
+    completed_review = st.session_state.get("completed_review")
+    if completed_review and st.session_state.get("completed_review_signature") == review_signature:
+        st.markdown("### Review results")
+        st.caption(f"Model run: `{completed_review['run_id']}`")
+        st.markdown("#### Contract triage")
+        st.dataframe(completed_review["triage"], use_container_width=True)
+        st.markdown("#### Detected categories and evidence")
+        clauses = completed_review["clauses"]
+        if clauses.empty:
+            st.info("No categories cleared the model threshold for these contracts.")
+        else:
+            display_cols = ["contract_id", "category", "risk_level", "risk_score",
+                            "evidence_text", "start_char", "end_char"]
+            st.dataframe(clauses[display_cols], use_container_width=True)
+
+        report_files = [Path(name) for name in completed_review["reports"] if name.endswith(".txt")]
+        if report_files:
+            st.markdown("#### Full review report")
+            selected_report_name = st.selectbox(
+                "Contract report", options=[path.name for path in report_files]
+            )
+            report_path = next(path for path in report_files if path.name == selected_report_name)
+            report_text = report_path.read_text(encoding="utf-8")
+            st.text_area("Report contents", value=report_text, height=700, disabled=True,
+                         label_visibility="collapsed")
+            st.download_button(
+                "Download report",
+                data=report_text,
+                file_name=report_path.name,
+                mime="text/plain",
+            )
 
     st.markdown("#### Pipeline status")
     metric_cols = st.columns(len(counts))

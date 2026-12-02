@@ -50,10 +50,14 @@ streamlit run app.py
 
 The **Prepare, train & evaluate** tab builds the chunk and label files, then
 trains/evaluates the transformer. The **Review contracts** tab accepts a CUAD
-sample or an uploaded `.txt` file and exposes ingest, inference, risk scoring,
-and report generation as separate actions. Select only the contracts you want
-each stage to process. Data preparation replaces the existing processed files;
-training writes to the output directory in the selected transformer config.
+sample, an existing database contract, or uploaded `.txt`, searchable `.pdf`,
+`.docx`, and `.doc` files. One **Run complete contract review** action performs
+ingestion/chunking, inference, risk scoring, triage, and report generation, then
+shows the detected categories and a readable report preview with a download
+button. Scanned PDFs need OCR first. Legacy `.doc` files need the `antiword`
+system utility; saving them as `.docx` also works. Data preparation replaces
+the existing processed files; training writes to the output directory in the
+selected transformer config.
 
 The dashboard runs work in the Streamlit server's Python process. It does not
 provide GPU access by itself; use a Colab GPU runtime for model training and
