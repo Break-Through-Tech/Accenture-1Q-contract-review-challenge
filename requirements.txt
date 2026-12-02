@@ -12,6 +12,9 @@ seaborn
 torch
 transformers
 
+# Interactive dashboard
+streamlit
+
 # Testing
 pytest
 
