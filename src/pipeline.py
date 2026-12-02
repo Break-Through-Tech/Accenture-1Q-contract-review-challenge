@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.clean.injection import remove_injections
 from src.clean.light import clean_transformer_text
 from src.db import store
 from src.db.runs import register_model_run, resolve_run_id
@@ -139,7 +140,7 @@ def ingest(conn, contracts, force=False, log=print):
     """
     ids = []
     for contract in contracts:
-        contract_id, text = contract["contract_id"], contract["text"]
+        contract_id, text = contract["contract_id"], remove_injections(contract["text"])
         if not force and _already_ingested(conn, contract_id, len(text)):
             log(f"  ingest  skip  {contract_id[:70]} (already in DB)")
             ids.append(contract_id)
